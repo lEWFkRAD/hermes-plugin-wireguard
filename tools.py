@@ -13,10 +13,16 @@ used by Hermes tool plugins.
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
+
+PLUGIN_ID = "wireguard"
+DEFAULT_WG_PATH = r"C:\Program Files\WireGuard\wg.exe"
 
 DEFAULTS = {
-    "wg_path": r"C:\Program Files\WireGuard\wg.exe",
+    # "" means auto-discover via PATH and standard WireGuard Windows install paths.
+    "wg_path": "",
     # "" means: no tunnel configured. The tunnel is then auto-discovered
     # with `wg show interfaces` when exactly one interface exists.
     "tunnel": "",
@@ -27,6 +33,8 @@ DEFAULTS = {
 }
 
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
+_TUNNEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_$.-]{0,255}$")
 
 
 def _cfg():
@@ -34,19 +42,126 @@ def _cfg():
     try:
         from hermes_cli.config import load_config_readonly
 
-        section = (load_config_readonly() or {}).get("wireguard") or {}
-        for key in DEFAULTS:
-            if key in section:
-                cfg[key] = section[key]
+        raw = load_config_readonly() or {}
+        # Legacy top-level `wireguard:` section first (lowest precedence).
+        legacy = raw.get("wireguard")
+        if isinstance(legacy, dict):
+            _merge_section(cfg, legacy)
+        # Hermes 1.0 `hermes plugins config wireguard` settings take precedence.
+        entries = ((raw.get("plugins") or {}).get("entries") or {})
+        entry = entries.get(PLUGIN_ID) or {}
+        for subkey in ("config", "settings"):
+            section = entry.get(subkey)
+            if isinstance(section, dict):
+                _merge_section(cfg, section)
     except Exception:  # noqa: BLE001 - config is optional; defaults apply
         pass
+    try:
+        timeout = int(cfg["timeout_seconds"])
+    except (TypeError, ValueError):
+        timeout = DEFAULTS["timeout_seconds"]
+    cfg["timeout_seconds"] = max(1, min(120, timeout))
+    for key in ("wg_path", "tunnel", "service_name"):
+        cfg[key] = str(cfg.get(key) or "").strip()
     return cfg
+
+
+def _merge_section(cfg, section):
+    for key in DEFAULTS:
+        if key in section and section[key] is not None:
+            cfg[key] = section[key]
+    if not cfg.get("wg_path") and section.get("wg_exe"):
+        cfg["wg_path"] = section["wg_exe"]
+
+
+def _wg_candidates():
+    """Return candidate paths for WireGuard's wg.exe on Windows."""
+    candidates = []
+    for name in ("wg.exe", "wg"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for env_key, sub in (
+        ("ProgramFiles", ("WireGuard", "wg.exe")),
+        ("ProgramW6432", ("WireGuard", "wg.exe")),
+        ("ProgramFiles(x86)", ("WireGuard", "wg.exe")),
+        ("LOCALAPPDATA", ("Programs", "WireGuard", "wg.exe")),
+    ):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            candidates.append(os.path.join(base, *sub))
+    candidates.append(DEFAULT_WG_PATH)
+    seen = set()
+    unique = []
+    for path in candidates:
+        norm = os.path.normcase(os.path.normpath(path))
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(path)
+    return unique
+
+
+def _resolve_wg_exe(cfg):
+    """Resolve wg.exe path; returns (resolved_path, searched_paths)."""
+    explicit = (cfg.get("wg_path") or "").strip()
+    if explicit:
+        expanded = os.path.expanduser(os.path.expandvars(explicit))
+        if os.path.exists(expanded):
+            return expanded, [expanded]
+        return None, [expanded]
+    searched = _wg_candidates()
+    for candidate in searched:
+        if os.path.exists(candidate):
+            return candidate, searched
+    return None, searched
+
+
+def _resolve_sc_exe():
+    """Resolve sc.exe safely under packaged Windows environments."""
+    found = shutil.which("sc.exe")
+    if found:
+        return found
+    for env_key in ("SystemRoot", "WINDIR"):
+        root = os.environ.get(env_key, "").strip()
+        if root:
+            candidate = os.path.join(root, "System32", "sc.exe")
+            if os.path.exists(candidate):
+                return candidate
+    return "sc.exe"
+
+
+def _resolve_powershell_exe():
+    """Resolve powershell.exe safely under packaged Windows environments."""
+    for name in ("powershell.exe", "powershell"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for env_key in ("SystemRoot", "WINDIR"):
+        root = os.environ.get(env_key, "").strip()
+        if root:
+            candidate = os.path.join(
+                root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+            )
+            if os.path.exists(candidate):
+                return candidate
+    return "powershell.exe"
+
+
+def _subprocess_creationflags():
+    """Suppress console window flashes when spawned from Hermes Desktop on Windows."""
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
 
 
 def _run(cmd, timeout):
     """Run a local command; return (rc, stdout, stderr)."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        kwargs = {}
+        flags = _subprocess_creationflags()
+        if flags:
+            kwargs["creationflags"] = flags
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kwargs)
         return p.returncode, p.stdout or "", p.stderr or ""
     except subprocess.TimeoutExpired:
         return 124, "", "TIMEOUT after %ss" % timeout
@@ -69,14 +184,25 @@ def _resolve_tunnel(cfg):
 
     Returns (tunnel_name, None) on success, or (None, fail_json) when no
     tunnel is configured and auto-discovery cannot pick exactly one.
-    Mutates cfg to fill in the derived service name.
+    Mutates cfg to fill in the resolved wg_path and derived service name.
     """
+    wg_exe, searched = _resolve_wg_exe(cfg)
+    if not wg_exe:
+        return None, _fail(
+            "wg_exe_missing",
+            path=cfg.get("wg_path") or DEFAULT_WG_PATH,
+            searched=searched,
+            hint=(
+                "Install WireGuard for Windows or set wg_path via "
+                "'hermes plugins config wireguard'."
+            ),
+        )
+    cfg["wg_path"] = wg_exe
+
     tunnel = (cfg.get("tunnel") or "").strip()
     if not tunnel:
-        if not os.path.exists(cfg["wg_path"]):
-            return None, _fail("wg_exe_missing", path=cfg["wg_path"])
         rc, out, err = _run(
-            [cfg["wg_path"], "show", "interfaces"], cfg["timeout_seconds"]
+            [wg_exe, "show", "interfaces"], cfg["timeout_seconds"]
         )
         if rc == 124:
             return None, _fail("wg_timeout")
@@ -93,8 +219,8 @@ def _resolve_tunnel(cfg):
                 interfaces=[],
                 hint=(
                     "No WireGuard interfaces found. Create a tunnel in "
-                    "WireGuard for Windows, or set wireguard.tunnel in "
-                    "config to the tunnel name."
+                    "WireGuard for Windows, or set tunnel via "
+                    "'hermes plugins config wireguard'."
                 ),
             )
         else:
@@ -102,20 +228,27 @@ def _resolve_tunnel(cfg):
                 "tunnel_ambiguous",
                 interfaces=names,
                 hint=(
-                    "More than one WireGuard interface exists. Set "
-                    "wireguard.tunnel in config to the tunnel name to "
-                    "report on."
+                    "More than one WireGuard interface exists. Set tunnel via "
+                    "'hermes plugins config wireguard' to pick one."
                 ),
             )
+    if not _TUNNEL_NAME_RE.fullmatch(tunnel):
+        return None, _fail("invalid_tunnel_name", tunnel=tunnel)
     cfg["tunnel"] = tunnel
-    if not (cfg.get("service_name") or "").strip():
-        cfg["service_name"] = "WireGuardTunnel$" + tunnel
+    service_name = (cfg.get("service_name") or "").strip()
+    if not service_name:
+        service_name = "WireGuardTunnel$" + tunnel
+    if not _SERVICE_NAME_RE.fullmatch(service_name):
+        return None, _fail("invalid_service_name", service_name=service_name)
+    cfg["service_name"] = service_name
     return tunnel, None
 
 
 def _service_state(cfg):
     """Running / Stopped / NotFound for the tunnel's Windows service."""
-    rc, out, err = _run(["sc.exe", "query", cfg["service_name"]], cfg["timeout_seconds"])
+    rc, out, err = _run(
+        [_resolve_sc_exe(), "query", cfg["service_name"]], cfg["timeout_seconds"]
+    )
     text = out + err
     if "1060" in text or "FAILED" in text:
         return "NotFound"
@@ -131,14 +264,16 @@ def _service_state(cfg):
 def _tunnel_address(cfg):
     """IPv4 address/prefix of the tunnel adapter (for example
     '192.0.2.1/24'), or None when it cannot be read."""
+    escaped_tunnel = cfg["tunnel"].replace("'", "''")
     ps = (
         "(Get-NetIPAddress -InterfaceAlias '%s' -AddressFamily IPv4 "
         "| Select-Object -First 1 "
         "| ForEach-Object { $_.IPAddress + '/' + $_.PrefixLength })"
-        % cfg["tunnel"]
+        % escaped_tunnel
     )
     rc, out, _ = _run(
-        ["powershell", "-NoProfile", "-Command", ps], cfg["timeout_seconds"]
+        [_resolve_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", ps],
+        cfg["timeout_seconds"],
     )
     if rc == 0:
         value = out.strip().splitlines()
@@ -206,10 +341,15 @@ def _collect(cfg):
     when wg ran but failed (tunnel down), or a _fail JSON string for
     errors that are reported as-is.
     """
-    if not os.path.exists(cfg["wg_path"]):
-        return _fail("wg_exe_missing", path=cfg["wg_path"])
+    wg_exe, searched = _resolve_wg_exe(cfg)
+    if not wg_exe:
+        return _fail(
+            "wg_exe_missing",
+            path=cfg.get("wg_path") or DEFAULT_WG_PATH,
+            searched=searched,
+        )
     rc, out, err = _run(
-        [cfg["wg_path"], "show", cfg["tunnel"]], cfg["timeout_seconds"]
+        [wg_exe, "show", cfg["tunnel"]], cfg["timeout_seconds"]
     )
     if rc == 124:
         return _fail("wg_timeout")
@@ -239,7 +379,7 @@ def vpn_status_handler(params=None, **kwargs):
     collected = _collect(cfg)
     if isinstance(collected, str):
         return collected
-    (interface, peers), failure = collected
+    parsed, failure = collected
     if failure is not None:
         out, err = failure
         return _ok(
@@ -251,6 +391,7 @@ def vpn_status_handler(params=None, **kwargs):
                 "detail": ((out + err).strip()[:300] or "wg show failed"),
             }
         )
+    interface, peers = parsed
     return _ok(
         {
             "service_state": service_state,
@@ -273,11 +414,12 @@ def vpn_peers_handler(params=None, **kwargs):
     collected = _collect(cfg)
     if isinstance(collected, str):
         return collected
-    (interface, peers), failure = collected
+    parsed, failure = collected
     if failure is not None:
         out, err = failure
         return _fail(
             "tunnel_down",
             detail=((out + err).strip()[:300] or "wg show failed"),
         )
+    _interface, peers = parsed
     return _ok({"tunnel": cfg["tunnel"], "peer_count": len(peers), "peers": peers})

@@ -1,9 +1,35 @@
+manifest_version: 2
 name: wireguard
-version: "0.1.0"
+label: WireGuard
+version: "0.2.0"
 description: "Read-only status and peer list for a WireGuard server running on the same Windows machine as Hermes. v1 never changes the tunnel: no service control, no peer changes, and it never reads the tunnel configuration file or any private key material."
 author: "LewfKrad"
 kind: standalone
 requires_hermes: ">=0.21.3"
+platforms:
+  - windows
 provides_tools:
   - vpn_status
   - vpn_peers
+provides_hooks: []
+config_schema:
+  tunnel:
+    type: str
+    default: ""
+    label: Tunnel name
+    description: WireGuard tunnel/interface name. Auto-discovered when blank and exactly one tunnel exists.
+  wg_path:
+    type: str
+    default: ""
+    label: Path to wg.exe
+    description: Optional explicit path to wg.exe. Auto-discovered via PATH and standard WireGuard install locations when blank.
+  service_name:
+    type: str
+    default: ""
+    label: Windows service name
+    description: Optional Windows service name override (defaults to WireGuardTunnel$<tunnel>).
+  timeout_seconds:
+    type: int
+    default: 15
+    label: Command timeout (seconds)
+    description: Timeout per local wg.exe, sc.exe, or PowerShell call (1 to 120 seconds).
