@@ -23,50 +23,63 @@ tunnel started (or ever), and its transfer totals come back null.
 
 ## Requirements
 
-- Windows, with **WireGuard for Windows** installed (the plugin shells
-  out to `wg.exe`, `sc.exe`, and one PowerShell adapter lookup).
-- Hermes 0.21.3 or later.
+- Windows (`platforms: [windows]`), with **WireGuard for Windows** installed
+  (the plugin runs `wg.exe`, `sc.exe`, and one non-interactive PowerShell
+  adapter lookup with `CREATE_NO_WINDOW`, so no console flashes in Hermes
+  Desktop).
+- Hermes Agent 0.21.3 or later (including Hermes Agent 1.0+).
 - The tunnel's Windows service is the one WireGuard creates for a
   tunnel, named `WireGuardTunnel$<tunnel>`.
 
-## Install
+## Install (Hermes Agent 1.0+)
 
-1. Copy the `wireguard` folder into your Hermes plugins directory
-   (for example `%LOCALAPPDATA%\hermes\plugins\wireguard`).
-2. Add `wireguard` to the `plugins.enabled` list in your Hermes
-   `config.yaml`:
+Install from the Hermes Plugin Catalog / Hermes Market:
 
-   ```yaml
-   plugins:
-     enabled:
-       - wireguard
-   ```
+```powershell
+hermes plugins install wireguard --enable
+```
 
-3. Restart Hermes. The two tools appear alongside the built-in tools.
+Or open the Hermes Market install link in Hermes Desktop:
+`hermes://plugin/install?name=wireguard`
 
-With no further configuration, the plugin finds the tunnel on its
-own when the machine has exactly one WireGuard interface: it runs
-`wg show interfaces` and uses the single result. If the machine has
-zero interfaces, or more than one, the tools return a structured
-error saying so instead of guessing.
+For manual / local installs:
+
+1. Copy this plugin folder into `%LOCALAPPDATA%\hermes\plugins\wireguard`
+   (or `<HERMES_HOME>\plugins\wireguard`).
+2. Run `hermes plugins enable wireguard` (or add `wireguard` to
+   `plugins.enabled` in `config.yaml`).
+
+With no further configuration, the plugin automatically locates `wg.exe` (via
+`PATH`, `%ProgramFiles%\WireGuard\wg.exe`, `%ProgramFiles(x86)%\WireGuard\wg.exe`,
+and `%LOCALAPPDATA%\Programs\WireGuard\wg.exe`) and discovers the tunnel on its
+own when the machine has exactly one WireGuard interface (`wg show interfaces`).
+If the machine has zero interfaces, or more than one, the tools return a
+structured error saying so instead of guessing.
 
 ## Configuration (optional)
 
-Settings live in a top-level `wireguard:` section of `config.yaml`.
-Every key is optional:
+On Hermes 1.0+, configure the plugin with the terminal editor or Hermes Desktop
+**Settings → Plugins**:
+
+```powershell
+hermes plugins config wireguard
+```
+
+Available `config_schema` settings (`plugins.entries.wireguard.settings`):
+
+- `tunnel` — WireGuard tunnel/interface name (auto-discovered when blank and
+  exactly one tunnel exists).
+- `wg_path` — explicit path to `wg.exe` (auto-discovered when blank).
+- `service_name` — Windows service override (default: `WireGuardTunnel$<tunnel>`).
+- `timeout_seconds` — per-command timeout in seconds (`1–120`, default: `15`).
+
+A legacy top-level `wireguard:` block in `config.yaml` also continues to work:
 
 ```yaml
 wireguard:
-  # Tunnel (interface) name. Set this when the machine has more than
-  # one tunnel, or to pin the answer to one tunnel.
   tunnel: "example-tunnel"
-  # Path to wg.exe. Default: "C:\Program Files\WireGuard\wg.exe"
   wg_path: "C:\\Program Files\\WireGuard\\wg.exe"
-  # Windows service to query for state. Default: derived from the
-  # tunnel as "WireGuardTunnel$<tunnel>".
   service_name: "WireGuardTunnel$example-tunnel"
-  # Seconds before any single wg/sc/PowerShell call is given up on.
-  # Default: 15
   timeout_seconds: 15
 ```
 
